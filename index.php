@@ -311,7 +311,11 @@ function parse_roots(string $html): array {
     // Pass 1: assemble titles and descs without prices so continuation checks work
     foreach ($pairs as $p) {
         $last = count($items) - 1;
-        if ($p['cat'] === 'lisäke' && $last >= 0) {
+        if ($p['cat'] === '' && preg_match('/^[-–—•*·]\s*\S/u', $p['dish'])) {
+            // A bulleted line (set menus, e.g. the joululounas course list) is a
+            // plain line under the heading above it, not a dish title of its own
+            $items[] = ['title' => '', 'desc' => $p['dish']];
+        } elseif ($p['cat'] === 'lisäke' && $last >= 0) {
             // Append side to previous item's desc
             $items[$last]['desc'] .= ($items[$last]['desc'] ? ', ' : '') . $p['dish'];
         } elseif ($p['cat'] === '' && $last >= 0 && str_ends_with(rtrim($items[$last]['desc']), ',')) {
@@ -684,7 +688,7 @@ $toggle_url   = '?city=' . $other_city . ($offset ? '&d=1' : '');
   <?php if (!empty($c['price'])): ?><div class="card-price"><?= htmlspecialchars($c['price']) ?></div><?php endif ?>
   <?php foreach ($c['items'] as $it): ?>
   <div class="dish">
-    <div class="dish-title"><?= htmlspecialchars($it['title']) ?></div>
+    <?php if ($it['title'] !== ''): ?><div class="dish-title"><?= htmlspecialchars($it['title']) ?></div><?php endif ?>
     <?php if ($it['desc']): ?><div class="dish-desc"><?= htmlspecialchars($it['desc']) ?></div><?php endif ?>
   </div>
   <?php endforeach ?>
