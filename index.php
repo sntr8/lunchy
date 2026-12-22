@@ -142,12 +142,23 @@ function parse_ditrevi(string $html, string $day_s, string $day_l): array {
 // Agnes: weekly menu from the text-editor widget, stops before set-menu section
 function parse_agnes(string $html): array {
     $clean = strip_page($html);
+    // Scope to the agnes-viikon columns before looking for a priced widget. The
+    // page-wide scan used to fall through to the footer on any week without a
+    // normal dish list, and the footer's phone rate ("0,34 €/min") reads as a
+    // price, so the card filled up with the copyright line and contact details.
+    $start = strpos($clean, 'agnes-viikon');
+    if ($start === false) return [];
+    $start = strpos($clean, '>', $start); // the match is inside the column's class attribute
+    if ($start === false) return [];
+    $start++;
+    $end   = strpos($clean, 'elementor-location-footer', $start);
+    $scope = $end !== false ? substr($clean, $start, $end - $start) : substr($clean, $start, 12000);
     $pos = 0;
-    while (($wpos = strpos($clean, 'data-widget_type="text-editor.default"', $pos)) !== false) {
+    while (($wpos = strpos($scope, 'data-widget_type="text-editor.default"', $pos)) !== false) {
         // Skip past the closing > of the opening div tag
-        $tag_end = strpos($clean, '>', $wpos);
+        $tag_end = strpos($scope, '>', $wpos);
         if ($tag_end === false) break;
-        $chunk = substr($clean, $tag_end + 1, 4000);
+        $chunk = substr($scope, $tag_end + 1, 4000);
         if (preg_match('/\d+\s*€/', $chunk)) {
             $stop = strpos($chunk, 'LOUNASMENU');
             if ($stop !== false) $chunk = substr($chunk, 0, $stop);
@@ -155,7 +166,9 @@ function parse_agnes(string $html): array {
         }
         $pos = $wpos + 1;
     }
-    return [];
+    // No priced dish list this week (holiday menu, a link to a separate page).
+    // Render whatever the section does say rather than dropping the card.
+    return lines_to_items(html_to_lines($scope));
 }
 
 // Nobi: nobi-viikon section — weekly items (pre-day) + today's day-specific item
