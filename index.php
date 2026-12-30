@@ -45,7 +45,6 @@ function fetch_all(array $sources, bool $force = false): array {
             CURLOPT_USERAGENT      => 'Mozilla/5.0 (Linux) AppleWebKit/537.36 Chrome/125.0 Safari/537.36',
             CURLOPT_FOLLOWLOCATION => true,
             CURLOPT_TIMEOUT        => 5,
-            CURLOPT_SSL_VERIFYPEER => $src['ssl_verify'] ?? true,
         ]);
         curl_multi_add_handle($mh, $ch);
         $handles[$url] = $ch;
@@ -414,25 +413,6 @@ function parse_roots(string $html, int $ts): array {
     return $items;
 }
 
-// Brahen Kellari: custom CMS, day sections by id="{day_l}" with .nimi.fi dish divs
-function parse_brahenkellari(string $html, string $day_l): array {
-    libxml_use_internal_errors(true);
-    $dom = new DOMDocument();
-    @$dom->loadHTML('<?xml encoding="UTF-8">' . $html);
-    $xp = new DOMXPath($dom);
-    $day_div = $xp->query('//*[@id="' . mb_strtolower($day_l) . '"]');
-    if (!$day_div->length) return [];
-    $items = [];
-    foreach ($xp->query('.//*[contains(@class,"nimi")]', $day_div->item(0)) as $el) {
-        $title = html_entity_decode(trim(preg_replace('/\s+/', ' ', $el->textContent)), ENT_QUOTES | ENT_HTML5, 'UTF-8');
-        $title = trim(preg_replace('/[\xc2\xa0\x{00A0}]/u', ' ', $title));
-        $title = trim(preg_replace('/\s+/', ' ', $title));
-        if (strlen($title) > 3 && preg_match('/\d+[,.]\d+\s*€/', $title))
-            $items[] = ['title' => $title, 'desc' => ''];
-    }
-    return $items;
-}
-
 // Koulu: Elementor text-editor post listing, day headers include date (e.g. "Keskiviikko 24.6.")
 function parse_koulu(string $html, string $day_s, string $day_l): array {
     $clean = strip_page($html);
@@ -682,9 +662,6 @@ $all_sources = [
          'price' => fn($h) => price_of('/Lounaspöydän hinta (\d+[,.]\d+|\d+)\s*€/iu', $h)],
         ['name' => 'di Trevi', 'hours' => '11–14', 'fetch' => 'https://ditrevi.fi/lounas/',
          'parse' => fn($h) => parse_ditrevi($h, $day_s, $day_l)],
-        ['name' => 'Brahen Kellari', 'hours' => '11–14', 'fetch' => 'https://www.brahenkellari.fi/fi/menu/lounas/lounaslista',
-         'ssl_verify' => false,
-         'parse' => fn($h) => parse_brahenkellari($h, $day_l)],
         ['name' => 'Blanko', 'hours' => '11–15', 'fetch' => 'https://blanko.net/lounas',
          'parse' => fn($h) => parse_menu_block($h, $day_s)],
         ['name' => 'Nerå', 'hours' => '11–14:30', 'fetch' => 'https://www.nera.fi/lounas',
