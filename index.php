@@ -24,25 +24,53 @@ if (isset($_GET['city']) && in_array($_GET['city'], ['turku', 'helsinki'], true)
 $city = $_COOKIE['lunchy_city'] ?? 'turku';
 header('Cache-Control: no-store');
 
-function fetch(string $url, bool $force = false, bool $ssl_verify = true): ?string {
+// Fetch all sources in parallel, going through the cache. Returns per URL:
+//   html  page body, or null when there is nothing usable
+//   time  when that copy was actually fetched
+//   stale true when the refetch failed and an old copy is standing in
+function fetch_all(array $sources, bool $force = false): array {
     @mkdir(CACHE, 0755, true);
-    $f = CACHE . '/' . md5($url);
-    if (!$force && is_file($f) && (time() - filemtime($f)) < TTL)
-        return file_get_contents($f) ?: null;
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_USERAGENT      => 'Mozilla/5.0 (Linux) AppleWebKit/537.36 Chrome/125.0 Safari/537.36',
-        CURLOPT_FOLLOWLOCATION => true,
-        CURLOPT_TIMEOUT        => 5,
-        CURLOPT_SSL_VERIFYPEER => $ssl_verify,
-    ]);
-    $html = curl_exec($ch);
-    curl_close($ch);
-    if ($html && strlen($html) > 500) { @file_put_contents($f, $html); return $html; }
-    if (is_file($f) && (time() - filemtime($f)) < STALE_MAX)
-        return file_get_contents($f) ?: null;
-    return null;
+    $out = []; $handles = [];
+    $mh = curl_multi_init();
+    foreach ($sources as $src) {
+        $url = $src['fetch'];
+        $f = CACHE . '/' . md5($url);
+        if (!$force && is_file($f) && (time() - filemtime($f)) < TTL) {
+            $out[$url] = ['html' => file_get_contents($f) ?: null, 'time' => filemtime($f), 'stale' => false];
+            continue;
+        }
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_USERAGENT      => 'Mozilla/5.0 (Linux) AppleWebKit/537.36 Chrome/125.0 Safari/537.36',
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_TIMEOUT        => 5,
+            CURLOPT_SSL_VERIFYPEER => $src['ssl_verify'] ?? true,
+        ]);
+        curl_multi_add_handle($mh, $ch);
+        $handles[$url] = $ch;
+    }
+    do {
+        $status = curl_multi_exec($mh, $running);
+        if ($running && curl_multi_select($mh, 1.0) === -1) usleep(10000);
+    } while ($running && $status === CURLM_OK);
+
+    foreach ($handles as $url => $ch) {
+        $f    = CACHE . '/' . md5($url);
+        $html = curl_multi_getcontent($ch);
+        $ok   = curl_getinfo($ch, CURLINFO_RESPONSE_CODE) === 200 && curl_errno($ch) === 0;
+        curl_multi_remove_handle($mh, $ch);
+        if ($ok && $html && strlen($html) > 500) {
+            @file_put_contents($f, $html, LOCK_EX);
+            $out[$url] = ['html' => $html, 'time' => time(), 'stale' => false];
+        } elseif (is_file($f) && (time() - filemtime($f)) < STALE_MAX) {
+            $out[$url] = ['html' => file_get_contents($f) ?: null, 'time' => filemtime($f), 'stale' => true];
+        } else {
+            $out[$url] = ['html' => null, 'time' => null, 'stale' => false];
+        }
+    }
+    curl_multi_close($mh);
+    return $out;
 }
 
 // Squarespace menu-block parser (Blanko, Nera)
@@ -127,6 +155,24 @@ function parse_day_id(string $html, string $prefix, string $day_s, string $day_l
     return lines_to_items($has_d ? $dl : $lines);
 }
 
+// Tårget: a buffet, so every line under the day is a dish of its own, with no prices
+function parse_target(string $html, string $day_s, string $day_l): array {
+    $clean = strip_page($html);
+    $pos = strpos($clean, 'id="matbar-' . $day_s . '"');
+    if ($pos === false) return [];
+    $chunk = substr($clean, strpos($clean, '>', $pos) + 1, 6000);
+    $next = strpos($chunk, '"matbar-');
+    if ($next !== false) $chunk = substr($chunk, 0, $next);
+    $has_d = false;
+    $items = [];
+    foreach (lines_for_day(html_to_lines($chunk), $day_l, $has_d) as $l) {
+        if (preg_match('/^etkö löytänyt/iu', $l) || is_allergen_key($l)) break;
+        if (mb_strlen($l) < 4 || str_ends_with($l, ':') || preg_match('/salaattipöytä|^talon jälkiruoka/iu', $l)) continue;
+        $items[] = ['title' => $l, 'desc' => ''];
+    }
+    return $items;
+}
+
 // di Trevi: combines trevi-viikon weekly items with today's ditrevi-{day} section
 function parse_ditrevi(string $html, string $day_s, string $day_l): array {
     $clean = strip_page($html);
@@ -162,13 +208,37 @@ function parse_agnes(string $html): array {
         if (preg_match('/\d+\s*€/', $chunk)) {
             $stop = strpos($chunk, 'LOUNASMENU');
             if ($stop !== false) $chunk = substr($chunk, 0, $stop);
-            return lines_to_items(html_to_lines($chunk));
+            return agnes_items(html_to_lines($chunk));
         }
         $pos = $wpos + 1;
     }
     // No priced dish list this week (holiday menu, a link to a separate page).
     // Render whatever the section does say rather than dropping the card.
-    return lines_to_items(html_to_lines($scope));
+    return agnes_items(html_to_lines($scope));
+}
+
+// The dish list is followed by a set menu: "Lounasmenu 35", then its courses
+// separated by "· · ·" lines. Keep that as one dish with a plain line per course.
+function agnes_items(array $lines): array {
+    foreach ($lines as $i => $l) {
+        if (!preg_match('/^lounasmenu\s+\d+/iu', $l)) continue;
+        $courses = [[]];
+        foreach (array_slice($lines, $i + 1) as $c) {
+            if (is_allergen_key($c)) break;
+            if (preg_match('/^[·•\s]+$/u', $c)) $courses[] = [];
+            else $courses[count($courses) - 1][] = $c;
+        }
+        $items = lines_to_items(array_slice($lines, 0, $i));
+        $items[] = ['title' => $l, 'desc' => ''];
+        foreach (array_filter($courses) as $c) $items[] = ['title' => '', 'desc' => implode(' – ', $c)];
+        return $items;
+    }
+    return lines_to_items($lines);
+}
+
+// "L = Laktoositon, VL = ..." closes the menu on most of these sites
+function is_allergen_key(string $line): bool {
+    return (bool)preg_match('/^(M|L|VL|G|V|VE)\s*=\s*\pL/iu', $line);
 }
 
 // Nobi: nobi-viikon section — weekly items (pre-day) + today's day-specific item
@@ -226,6 +296,7 @@ function lines_to_items(array $lines): array {
     $skip = '/^(viikko|viikon (lounas|alkuruoka|p)|tarjolla|lounas ?pöytä|take away|menu du jour|päivän lounas|koko viikon lista|lounasmenu|business lunch|etkö löytänyt|tutustu|turun lounaat|\*{3}|[LGVM]+ *= |lounaspöytään|talon (leip|jälki)|\bklo \d|\d+ ruokalajia|www\.|lounas tarjolla|lounaalla|lounas tarjoillaan|lounas sisältää|huom|nobi business|mystery of|à la carte|a la carte|lounasaikaan)/iu';
     $out = []; $cur = null;
     foreach ($lines as $l) {
+        if (is_allergen_key($l)) break; // only page furniture follows it
         if (strlen($l) < 3 || mb_stripos($l, 'salaattipöytä') !== false || preg_match($skip, $l)) continue;
         // \d{2},\d{2} = Finnish price (14,90); \d+\s*€ = with euro sign; \s\d{1,3}$ = bare number at end
         $has_price = preg_match('/\d{2},\d{2}/', $l) || preg_match('/\d+\s*€/u', $l) || preg_match('/\s\d{1,3}$/', $l);
@@ -251,14 +322,21 @@ function lines_to_items(array $lines): array {
     return $out;
 }
 
-// Roots Kitchen parser — lunch-row divs, today marked with id="tanaan"
-function parse_roots(string $html): array {
+// Roots Kitchen parser — one lunch-row div per day, headed "To 31.12.". Match on that
+// date: the page also marks today with id="tanaan", but it is served from a cache,
+// so the marker can sit on yesterday, and it can never point at tomorrow.
+function parse_roots(string $html, int $ts): array {
     libxml_use_internal_errors(true);
     $dom = new DOMDocument();
     @$dom->loadHTML('<?xml encoding="UTF-8">' . $html);
     $xp = new DOMXPath($dom);
-    $today = $xp->query('//*[@id="tanaan"]');
-    if (!$today->length) return [];
+    $row = null;
+    foreach ($xp->query('//div[contains(concat(" ", normalize-space(@class), " "), " lunch-row ")]') as $r) {
+        $head = $xp->query('.//*[contains(@class,"lunch-row__day")]', $r);
+        if ($head->length && preg_match('/(\d{1,2})\.\s*(\d{1,2})\./', $head->item(0)->textContent, $m)
+            && (int)$m[1] === (int)date('j', $ts) && (int)$m[2] === (int)date('n', $ts)) { $row = $r; break; }
+    }
+    if (!$row) return [];
 
     // Extract per-category prices from h4 headers — !isset() stops at first match per category
     $cat_prices = [];
@@ -287,12 +365,13 @@ function parse_roots(string $html): array {
         'jälkiruoka' => null,
     ];
     $pairs = [];
-    // Leaf dir="auto" nodes only. The page wraps each day's dishes in a chain
+    // Some days are plain <p> lines, others dir="auto" divs, so take both.
+    // Leaf nodes only. The page wraps each day's dishes in a chain
     // of nested dir="auto" divs (pasted from a social post), so matching every
     // dir="auto" node also matched ~7 wrappers per day, each of whose
     // textContent is the whole day's menu concatenated. That rendered the full
     // menu over and over above the real per-dish rows.
-    foreach ($xp->query('.//*[@dir="auto"][not(.//*[@dir="auto"])]', $today->item(0)) as $el) {
+    foreach ($xp->query('.//*[self::p or @dir="auto"][not(.//*[self::p or @dir="auto"])]', $row) as $el) {
         $t = trim(preg_replace('/\s+/', ' ', $el->textContent));
         if (!$t) continue;
         $colon = strpos($t, ':');
@@ -315,6 +394,8 @@ function parse_roots(string $html): array {
             // A bulleted line (set menus, e.g. the joululounas course list) is a
             // plain line under the heading above it, not a dish title of its own
             $items[] = ['title' => '', 'desc' => $p['dish']];
+        } elseif ($p['cat'] === '' && preg_match('/^olemme auki/iu', $p['dish'])) {
+            $items[] = ['title' => '', 'desc' => $p['dish']]; // exceptional opening hours
         } elseif ($p['cat'] === 'lisäke' && $last >= 0) {
             // Append side to previous item's desc
             $items[$last]['desc'] .= ($items[$last]['desc'] ? ', ' : '') . $p['dish'];
@@ -545,81 +626,126 @@ function p450_dishes(DOMNode $p): array {
     return $out;
 }
 
-// --- Build cards ---
-$cards = [];
+// Some sites list bare prices ("Paistettua lohta 17", "Risotto 14,90"), others
+// write the € themselves. Give every price in a dish title the same "14,90 €" form.
+function add_euro(string $title): string {
+    // Decimal price anywhere in the title, unless it is a quantity ("0,33 l")
+    $title = preg_replace('/(?<![\d,.])(\d{1,2},\d{2})(?!\d)(?!\s*(?:[cdm]?l|k?g|%)(?!\pL))(?:\s*(?:€|e(?!\pL)))?/iu', '$1 €', $title) ?? $title;
+    $title = preg_replace('/(\d)€/u', '$1 €', $title) ?? $title;
+    // Whole-euro price at the end, or just before a closing "(L, G)" note; not a week number
+    return preg_replace('/(?<!viikko|viikolla|viikon|vko)\s(\d{2})(?=(?:\s*\([^)]*\))?\s*$)/iu', ' $1 €', $title) ?? $title;
+}
 
-if ($city === 'turku') {
-    if ($is_wd && ($html = fetch('https://www.ravintolaagnes.fi/lounas/', $refresh))) {
-        $items = parse_agnes($html);
-        if ($items) $cards[] = ['name' => 'Agnes', 'url' => 'https://www.ravintolaagnes.fi/lounas/', 'items' => $items, 'hours' => '11–14'];
+// Drop leftovers no parser should have to know about: allergen keys and separator lines
+function clean_items(array $items): array {
+    $out = [];
+    foreach ($items as $it) {
+        if (is_allergen_key($it['title'])) continue;
+        if (is_allergen_key($it['desc'])) $it['desc'] = '';
+        if (!preg_match('/[\pL\pN]/u', $it['title'])) $it['title'] = '';
+        if ($it['title'] === '' && $it['desc'] === '') continue;
+        $it['title'] = add_euro($it['title']);
+        $out[] = $it;
     }
-    if ($is_wd && ($html = fetch('https://www.ravintolanobi.fi/lounas/', $refresh))) {
-        $items = parse_nobi($html, $day_l);
-        if ($items) $cards[] = ['name' => 'Nobi', 'url' => 'https://www.ravintolanobi.fi/lounas/', 'items' => $items, 'hours' => '11–14'];
-    }
-    if ($is_wd && ($html = fetch('https://fontana.fi/lunch/', $refresh))) {
-        $items = parse_day_id($html, 'fontana', $day_s, $day_l);
-        if ($items) $cards[] = ['name' => 'Fontana', 'url' => 'https://fontana.fi/lunch/', 'items' => $items, 'hours' => '11–14'];
-    }
-    if ($is_wd && ($html = fetch('https://www.matbar.fi/lounas/', $refresh))) {
-        $items = parse_day_id($html, 'matbar', $day_s, $day_l);
-        $tprice = preg_match('/Lounaspöydän hinta (\d+[,.]\d+|\d+)\s*€/iu', $html, $m) ? $m[1] . ' €' : '';
-        if ($items) $cards[] = ['name' => 'Tårget', 'url' => 'https://www.matbar.fi/lounas/', 'items' => $items, 'hours' => '11–15', 'price' => $tprice];
-    }
-    if ($is_wd && ($html = fetch('https://ditrevi.fi/lounas/', $refresh))) {
-        $items = parse_ditrevi($html, $day_s, $day_l);
-        if ($items) $cards[] = ['name' => 'di Trevi', 'url' => 'https://ditrevi.fi/lounas/', 'items' => $items, 'hours' => '11–14'];
-    }
-    if ($is_wd && ($html = fetch('https://www.brahenkellari.fi/fi/menu/lounas/lounaslista', $refresh, false))) {
-        $items = parse_brahenkellari($html, $day_l);
-        if ($items) $cards[] = ['name' => 'Brahen Kellari', 'url' => 'https://www.brahenkellari.fi/fi/menu/lounas/lounaslista', 'items' => $items, 'hours' => '11–14'];
-    }
-    if ($is_wd && ($bl = fetch('https://blanko.net/lounas', $refresh))) {
-        $items = parse_menu_block($bl, $day_s);
-        if ($items) $cards[] = ['name' => 'Blanko', 'url' => 'https://blanko.net/lounas', 'items' => $items, 'hours' => '11–15'];
-    }
-    if ($is_wd && ($ne = fetch('https://www.nera.fi/lounas', $refresh))) {
-        $items = parse_menu_block($ne, $day_s);
-        if ($items) $cards[] = ['name' => 'Nerå', 'url' => 'https://www.nera.fi/lounas', 'items' => $items, 'hours' => '11–14:30'];
-    }
-    if ($is_wd && ($ti = fetch('https://www.tinta.fi/lounas', $refresh))) {
-        $items = parse_tinta($ti, $day_s);
-        if ($items) $cards[] = ['name' => 'Tintå', 'url' => 'https://www.tinta.fi/lounas', 'items' => $items, 'hours' => '11–15'];
-    }
-    if ($is_wd && ($ro = fetch('https://rootskitchen.fi/kasvisruokalounas-turku/', $refresh))) {
-        $items = parse_roots($ro);
-        if ($items) $cards[] = ['name' => 'Roots', 'url' => 'https://rootskitchen.fi/kasvisruokalounas-turku/', 'items' => $items, 'hours' => '11–14'];
-    }
-    if ($is_wd && ($html = fetch('https://pizzeria450.fi/', $refresh))) {
-        $items = parse_p450($html, $day_l);
-        $pprice = preg_match('/Hinta (\d+(?:[,.]\d+)?)\s*€/u', $html, $m) ? $m[1] . ' €' : '';
-        if ($items) $cards[] = ['name' => 'Pizzeria 450', 'url' => 'https://pizzeria450.fi/', 'items' => $items, 'hours' => '11–15', 'price' => $pprice];
-    }
-    if ($is_wd && ($html = fetch('https://www.panimoravintolakoulu.fi/lounas/', $refresh))) {
-        $items = parse_koulu($html, $day_s, $day_l);
-        $kprice = preg_match('/KOKO NOUTOPÖYTÄ (\d+[,.]\d+|\d+)\s*€/iu', $html, $m) ? $m[1] . ' €' : '';
-        if ($items) $cards[] = ['name' => 'Koulu', 'url' => 'https://www.panimoravintolakoulu.fi/lounas/', 'items' => $items, 'hours' => '11–14', 'price' => $kprice];
-    }
-} else {
-    if ($is_wd && ($json = fetch('https://lounastaja.app/api/v1/widget/6caa04b4-245e-483a-a36d-55f7b2a2ddd1/ufCi2XUGEyE20Owmd4nt', $refresh))) {
-        $items = parse_lounastaja_json($json, $dow);
-        if ($items) $cards[] = ['name' => 'Roslund', 'url' => 'https://roslund.fi/pages/ravintola', 'items' => $items, 'hours' => '11–15'];
-    }
-    if ($is_wd && ($html = fetch('https://limerestaurants.fi/lime-leaf-lounas/', $refresh))) {
-        $items = parse_lime_leaf($html, $day_l);
-        $llprice = preg_match('/Arkisin[^€<]*?(\d+[,.]\d+)\s*€/iu', strip_tags($html), $m) ? $m[1] . ' €' : '';
-        if ($items) $cards[] = ['name' => 'Lime Leaf', 'url' => 'https://limerestaurants.fi/lime-leaf-lounas/', 'items' => $items, 'hours' => '11–15', 'price' => $llprice];
-    }
-    if ($is_wd && ($html = fetch('https://briossi.com/', $refresh))) {
-        $items = parse_briossi($html, $day_s);
-        $bpos = strpos($html, 'LOUNASKEITOT');
-        $bprice = ($bpos !== false && preg_match('/(\d+,\d{2})\s*€/u', substr($html, $bpos, 100), $m)) ? $m[1] . ' €' : '';
-        if ($items) $cards[] = ['name' => 'Briossi', 'url' => 'https://briossi.com/', 'items' => $items, 'hours' => '11–15', 'price' => $bprice];
+    return $out;
+}
+
+// True when the menu says there is no lunch on the day. Whole lines only, so a
+// notice about some other day does not hide a real menu.
+function says_closed(array $items, int $week): bool {
+    foreach ($items as $it)
+        foreach ([$it['title'], $it['desc']] as $t)
+            if (preg_match('/^(?:(?:viikolla|viikko|vko) (\d+) )?ei lounasta[.!]?$/iu', trim($t), $m)) {
+                if (!isset($m[1]) || (int)$m[1] === $week) return true;
+            } elseif (preg_match('/^(?:olemme )?suljettu(?: \pL+)?[.!]?$/iu', trim($t))) return true;
+    return false;
+}
+
+// First capture of $re in $text as "14,90 €", or ''
+function price_of(string $re, string $text): string {
+    return preg_match($re, $text, $m) ? $m[1] . ' €' : '';
+}
+
+// --- Sources ---
+// fetch = URL to download, url = link on the card when it differs,
+// parse = html -> items, price = html -> one price for the whole card
+$all_sources = [
+    'turku' => [
+        ['name' => 'Agnes', 'hours' => '11–14', 'fetch' => 'https://www.ravintolaagnes.fi/lounas/',
+         'parse' => fn($h) => parse_agnes($h)],
+        ['name' => 'Nobi', 'hours' => '11–14', 'fetch' => 'https://www.ravintolanobi.fi/lounas/',
+         'parse' => fn($h) => parse_nobi($h, $day_l)],
+        ['name' => 'Fontana', 'hours' => '11–14', 'fetch' => 'https://fontana.fi/lunch/',
+         'parse' => fn($h) => parse_day_id($h, 'fontana', $day_s, $day_l)],
+        ['name' => 'Tårget', 'hours' => '11–15', 'fetch' => 'https://www.matbar.fi/lounas/',
+         'parse' => fn($h) => parse_target($h, $day_s, $day_l),
+         'price' => fn($h) => price_of('/Lounaspöydän hinta (\d+[,.]\d+|\d+)\s*€/iu', $h)],
+        ['name' => 'di Trevi', 'hours' => '11–14', 'fetch' => 'https://ditrevi.fi/lounas/',
+         'parse' => fn($h) => parse_ditrevi($h, $day_s, $day_l)],
+        ['name' => 'Brahen Kellari', 'hours' => '11–14', 'fetch' => 'https://www.brahenkellari.fi/fi/menu/lounas/lounaslista',
+         'ssl_verify' => false,
+         'parse' => fn($h) => parse_brahenkellari($h, $day_l)],
+        ['name' => 'Blanko', 'hours' => '11–15', 'fetch' => 'https://blanko.net/lounas',
+         'parse' => fn($h) => parse_menu_block($h, $day_s)],
+        ['name' => 'Nerå', 'hours' => '11–14:30', 'fetch' => 'https://www.nera.fi/lounas',
+         'parse' => fn($h) => parse_menu_block($h, $day_s)],
+        ['name' => 'Tintå', 'hours' => '11–15', 'fetch' => 'https://www.tinta.fi/lounas',
+         'parse' => fn($h) => parse_tinta($h, $day_s)],
+        ['name' => 'Roots', 'hours' => '11–14', 'fetch' => 'https://rootskitchen.fi/kasvisruokalounas-turku/',
+         'parse' => fn($h) => parse_roots($h, $target_ts)],
+        ['name' => 'Pizzeria 450', 'hours' => '11–15', 'fetch' => 'https://pizzeria450.fi/',
+         'parse' => fn($h) => parse_p450($h, $day_l),
+         'price' => fn($h) => price_of('/Hinta (\d+(?:[,.]\d+)?)\s*€/u', $h)],
+        ['name' => 'Koulu', 'hours' => '11–14', 'fetch' => 'https://www.panimoravintolakoulu.fi/lounas/',
+         'parse' => fn($h) => parse_koulu($h, $day_s, $day_l),
+         'price' => fn($h) => price_of('/KOKO NOUTOPÖYTÄ (\d+[,.]\d+|\d+)\s*€/iu', $h)],
+    ],
+    'helsinki' => [
+        ['name' => 'Roslund', 'hours' => '11–15', 'url' => 'https://roslund.fi/pages/ravintola',
+         'fetch' => 'https://lounastaja.app/api/v1/widget/6caa04b4-245e-483a-a36d-55f7b2a2ddd1/ufCi2XUGEyE20Owmd4nt',
+         'parse' => fn($h) => parse_lounastaja_json($h, $dow)],
+        ['name' => 'Lime Leaf', 'hours' => '11–15', 'fetch' => 'https://limerestaurants.fi/lime-leaf-lounas/',
+         'parse' => fn($h) => parse_lime_leaf($h, $day_l),
+         'price' => fn($h) => price_of('/Arkisin[^€<]*?(\d+[,.]\d+)\s*€/iu', strip_tags($h))],
+        ['name' => 'Briossi', 'hours' => '11–15', 'fetch' => 'https://briossi.com/',
+         'parse' => fn($h) => parse_briossi($h, $day_s),
+         'price' => fn($h) => ($p = strpos($h, 'LOUNASKEITOT')) !== false
+             ? price_of('/(\d+,\d{2})\s*€/u', substr($h, $p, 100)) : ''],
+    ],
+];
+
+// --- Build cards ---
+// Every source gets a card: a missing menu says why instead of vanishing.
+$cards = [];
+$fetched_ts = null; // oldest up-to-date copy on the page; old stand-ins are flagged on their card
+if ($is_wd) {
+    $sources = $all_sources[$city === 'helsinki' ? 'helsinki' : 'turku'];
+    $pages   = fetch_all($sources, $refresh);
+    foreach ($sources as $src) {
+        $page = $pages[$src['fetch']];
+        $card = ['name' => $src['name'], 'url' => $src['url'] ?? $src['fetch'], 'hours' => $src['hours'],
+                 'items' => [], 'price' => '', 'note' => '', 'old' => ''];
+        if ($page['html'] === null) {
+            $card['note'] = 'Haku epäonnistui';
+        } else {
+            $items = clean_items($src['parse']($page['html']));
+            if (says_closed($items, (int)date('W', $target_ts))) {
+                $card['note'] = 'Ei lounasta';
+            } elseif (!$items) {
+                $card['note'] = $offset ? 'Ei listaa huomiselle' : 'Ei listaa tänään';
+            } else {
+                $card['items'] = $items;
+                $card['price'] = isset($src['price']) ? $src['price']($page['html']) : '';
+            }
+            if ($page['stale']) $card['old'] = 'Päivitys epäonnistui, lista haettu ' . date('j.n. H:i', $page['time']);
+            elseif ($fetched_ts === null || $page['time'] < $fetched_ts) $fetched_ts = $page['time'];
+        }
+        $cards[] = $card;
     }
 }
 
-usort($cards, fn($a, $b) => strcasecmp($a['name'], $b['name']));
-$fetched_at = date('H:i');
+// Alphabetical, with the cards that have no menu last
+usort($cards, fn($a, $b) => [!$a['items'], mb_strtolower($a['name'])] <=> [!$b['items'], mb_strtolower($b['name'])]);
 ?><!DOCTYPE html>
 <html lang="fi">
 <head>
@@ -641,6 +767,7 @@ h1{font-size:15px;font-weight:bold;text-transform:uppercase;letter-spacing:.08em
 .card-name a:hover{text-decoration:underline}
 .weekly-tag{font-weight:normal;text-transform:none;letter-spacing:0;color:#888;margin-left:4px}
 .card-price{font-weight:bold;font-size:13px;margin-bottom:6px}
+.card-old{color:#b00;font-size:12px;margin-bottom:6px}
 .dish{margin-bottom:6px}
 .dish-title{font-weight:bold}
 .dish-desc{color:#555;font-size:13px}
@@ -676,8 +803,6 @@ $toggle_url   = '?city=' . $other_city . ($offset ? '&d=1' : '');
 
 <?php if (!$is_wd): ?>
 <p class="no-lunch">Viikonloppu &mdash; useimmilla ravintoloilla ei lounasta.</p>
-<?php elseif (empty($cards)): ?>
-<p class="no-lunch">Ei lounastietoja saatavilla tänään.</p>
 <?php else: ?>
 <div class="grid">
 <?php foreach ($cards as $c): ?>
@@ -686,6 +811,8 @@ $toggle_url   = '?city=' . $other_city . ($offset ? '&d=1' : '');
     <a href="<?= htmlspecialchars($c['url']) ?>" target="_blank" rel="noopener"><?= htmlspecialchars($c['name']) ?></a><?php if (!empty($c['hours'])): ?><span class="weekly-tag"><?= htmlspecialchars($c['hours']) ?></span><?php endif ?>
   </div>
   <?php if (!empty($c['price'])): ?><div class="card-price"><?= htmlspecialchars($c['price']) ?></div><?php endif ?>
+  <?php if ($c['old'] !== ''): ?><div class="card-old"><?= htmlspecialchars($c['old']) ?></div><?php endif ?>
+  <?php if ($c['note'] !== ''): ?><div class="no-lunch"><?= htmlspecialchars($c['note']) ?></div><?php endif ?>
   <?php foreach ($c['items'] as $it): ?>
   <div class="dish">
     <?php if ($it['title'] !== ''): ?><div class="dish-title"><?= htmlspecialchars($it['title']) ?></div><?php endif ?>
@@ -698,7 +825,7 @@ $toggle_url   = '?city=' . $other_city . ($offset ? '&d=1' : '');
 <?php endif ?>
 
 <footer>
-  Haettu <?= $fetched_at ?> &nbsp;&middot;&nbsp; <a href="?r=1">Päivitä</a>
+  <?php if ($fetched_ts): ?>Haettu <?= date('H:i', $fetched_ts) ?> &nbsp;&middot;&nbsp; <?php endif ?><a href="?r=1">Päivitä</a>
 </footer>
 </body>
 </html>
